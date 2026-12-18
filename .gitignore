@@ -1,0 +1,21 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+.vscode/
+*.bin.elftool
+
+# UniApp / HBuilderX
+unpackage/
+node_modules/
+dist/
+.hbuilderx/
+app/.hbuilderx/
+*.apk
+*.wgtu
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
