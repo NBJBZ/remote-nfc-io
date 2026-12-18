@@ -1,30 +1,23 @@
 #include <Arduino.h>
-#include <WiFi.h>
-#include <ArduinoJson.h>
 
 #include "config.h"
-#include "netcfg.h"
 #include "nfc_tag.h"
-#include "mqtt_bridge.h"
+#include "ble_link.h"
 
-static uint32_t lastActive = 0;
 static uint32_t lastPoll = 0;
 static uint32_t lastCardAt = 0;
-static uint32_t awakeIdle = AWAKE_IDLE;
 static String   lastUid;
-static bool     mqttUp = false;
+static bool     everConnected = false;
 static bool     wantSleep = false;
 
 static void led(bool on) { digitalWrite(PIN_LED, on ? HIGH : LOW); }
 
 static void goSleep() {
   Serial.println("[sys] deep sleep");
-  mqttPublishState(false, 0);
+  bleNotifyLine("BYE");
   delay(120);
-  mqttDisconnect();
+  bleStop();
   nfcPowerDown();
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
   led(false);
   // 深度睡眠唤醒：GPIO0 低电平（按键外接 10k 上拉）
   pinMode(PIN_WAKE, INPUT_PULLUP);
@@ -34,20 +27,19 @@ static void goSleep() {
   esp_deep_sleep_start();
 }
 
-static void onCmd(const String& payload) {
-  StaticJsonDocument<256> d;
-  if (deserializeJson(d, payload)) return;
-  const char* cmd = d["cmd"] | "";
-  if (!strcmp(cmd, "read")) {
-    lastActive = millis();
-    Serial.println("[cmd] read");
-  } else if (!strcmp(cmd, "awake")) {
-    uint32_t sec = d["sec"] | 600;
-    awakeIdle = sec * 1000UL;
-    lastActive = millis();
-    Serial.printf("[cmd] awake %lus\n", (unsigned long)sec);
-  } else if (!strcmp(cmd, "sleep")) {
+static void onCmd(const String& cmd) {
+  String c = cmd;
+  c.toUpperCase();
+  if (c == "READ") {
+    bleNotifyLine("OK READ");
+  } else if (c == "PING") {
+    bleNotifyLine("PONG");
+  } else if (c == "INFO") {
+    bleNotifyLine("INFO {\"id\":\"" + bleDeviceName() + "\",\"fw\":\"" FW_VERSION "\"}");
+  } else if (c == "SLEEP") {
     wantSleep = true;
+  } else {
+    bleNotifyLine("ERR " + c);
   }
 }
 
@@ -55,75 +47,47 @@ void setup() {
   Serial.begin(115200);
   pinMode(PIN_LED, OUTPUT);
   pinMode(PIN_WAKE, INPUT_PULLUP);
-  delay(50);
-  // 若是按键唤醒，等手指松开再启动网络
+  delay(30);
+  // 若是按键唤醒，等手指松开再开始广播
   for (uint32_t t0 = millis(); digitalRead(PIN_WAKE) == LOW && millis() - t0 < 3000;)
     delay(10);
 
-  cfgLoad();
   nfcBegin();
-  Serial.printf("\n[sys] remote-nfc-io fw=%s id=%s\n", FW_VERSION, deviceId().c_str());
-
-  if (!wifiConnect(WIFI_TIMEOUT)) {
-    Serial.println("[wifi] 连接失败，进入配网模式");
-    portalStart();
-    return;
-  }
-  Serial.printf("[wifi] %s ip=%s\n", cfg().ssid.c_str(), WiFi.localIP().toString().c_str());
-  mqttBegin();
-  mqttOnCmd(onCmd);
-  lastActive = millis();
+  bleBegin();
+  bleOnCommand(onCmd);
+  Serial.printf("\n[sys] remote-nfc-io fw=%s name=%s\n", FW_VERSION,
+                bleDeviceName().c_str());
 }
 
 void loop() {
-  // ---- 配网模式 ----
-  if (portalActive()) {
-    portalLoop();
-    led((millis() / 200) % 2);
-    if (millis() > PORTAL_TIMEOUT) goSleep();
-    return;
-  }
+  bool conn = bleConnected();
+  if (conn) everConnected = true;
 
-  // ---- 网络 ----
-  mqttLoop();
-  bool up = mqttConnected();
-  if (up && !mqttUp) {
-    mqttUp = true;
-    lastActive = millis();
-    mqttPublishState(true, awakeIdle / 1000);
-  } else if (!up && mqttUp) {
-    mqttUp = false;
-  }
-  led(up);
-  if (!up) {
-    if (WiFi.status() != WL_CONNECTED && millis() - lastActive > 30000) {
-      Serial.println("[wifi] 掉线，重连");
-      WiFi.reconnect();
-      lastActive = millis();
-    }
-  }
-
-  // ---- 按键：手动触发一次读卡（延长唤醒） ----
-  if (digitalRead(PIN_WAKE) == LOW) lastActive = millis();
-
-  // ---- 寻卡 ----
-  if (millis() - lastPoll >= CARD_POLL) {
+  // 连接期间持续寻卡，读到即推送
+  if (conn && millis() - lastPoll >= CARD_POLL) {
     lastPoll = millis();
     String json;
     if (nfcRead(json)) {
-      lastActive = millis();
-      StaticJsonDocument<256> d;
-      deserializeJson(d, json);
-      String uid = (const char*)(d["uid"] | "");
+      String uid = json.substring(json.indexOf("\"uid\":\"") + 7);
+      uid = uid.substring(0, uid.indexOf('"'));
       if (uid != lastUid || millis() - lastCardAt > CARD_COOLDOWN) {
         lastUid = uid;
         lastCardAt = millis();
         Serial.printf("[card] %s\n", json.c_str());
-        mqttPublishCard(json);
+        bleNotifyLine("CARD " + json);
       }
     }
   }
 
+  // 状态灯：连接常亮，广播中慢闪
+  led(conn ? true : (millis() / 400) % 2);
+
   if (wantSleep) goSleep();
-  if (millis() - lastActive > awakeIdle) goSleep();
+
+  // 无人连接超时 / 断开后超时 → 休眠
+  if (!conn) {
+    uint32_t idle = everConnected ? bleSinceDisconnect() : millis();
+    uint32_t limit = everConnected ? DISC_SLEEP : NO_CLIENT_SLEEP;
+    if (idle > limit) goSleep();
+  }
 }

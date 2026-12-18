@@ -15,7 +15,7 @@
     {
       "path": "pages/setup/setup",
       "style": {
-        "navigationBarTitleText": "配网 / 设置"
+        "navigationBarTitleText": "使用说明"
       }
     }
   ],

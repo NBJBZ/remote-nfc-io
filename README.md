@@ -1,33 +1,35 @@
-# remote-nfc-io · ESP32-C3 远程 NFC 读卡器
+# remote-nfc-io · ESP32-C3 蓝牙 NFC 读卡器
 
-用一块 **ESP32-C3 Super Mini + RC522** 做的「按一下唤醒 → 远程读卡 → 自动休眠」小硬件，配一个 **uni-app（Android）** 手机端：
-手机通过 MQTT 让设备读卡，读到内容（通常是网址）后再用手机 NFC 把网址写进空白标签。
+一块 **ESP32-C3 Super Mini + RC522** 做的小硬件：按下按键 → 手机蓝牙连接 → 读卡 → 自动休眠。
+手机读到内容（通常是网址）后，再用手机自带 NFC 把网址写进空白标签。
+
+**没有服务器、没有配网、没有账号**：手机与设备之间直接走 BLE，数据不出本地链路。
 
 ```
-┌─────────────┐   SPI    ┌──────────────┐        ┌────────────┐   WebSocket   ┌──────────┐
-│  RC522 13.56M│◄────────►│ ESP32-C3     │  WiFi  │  MQTT      │◄─────────────►│ 手机 App │
-│  MIFARE/NTAG │  SPI     │ Super Mini   │◄──────►│  Broker    │   MQTT/WS     │ (uni-app)│
-└─────────────┘          │ 深睡 43µA    │        └────────────┘               └────┬─────┘
-                         └──────┬───────┘                                          │ NFC
-                                │ 按键唤醒(GPIO0)                    空白标签 ◄──────┘
+┌──────────────┐   SPI    ┌──────────────────┐   BLE(FFE0)   ┌─────────────┐
+│ RC522 13.56M │◄────────►│ ESP32-C3         │◄─────────────►│ 手机 App    │
+│ MIFARE/NTAG  │          │ Super Mini       │  写入/通知     │ (uni-app)   │
+└──────────────┘          │ 深睡 ~50µA       │               └──────┬──────┘
+                          └────────▲─────────┘                      │ 手机 NFC
+                                   │ 按键唤醒(GPIO0)         空白标签 ◄┘
 ```
 
 ## 目录
 
 ```
-firmware/            PlatformIO 工程（ESP32-C3 / Arduino 框架）
-  include/config.h   引脚、超时、默认 broker
-  src/netcfg.*       NVS 配置 + WiFi 连接 + 配网热点(AP+网页)
+firmware/            PlatformIO 工程（Arduino 框架 / NimBLE）
+  include/config.h   引脚、寻卡与休眠超时
+  src/ble_link.*     BLE 服务 FFE0：命令接收、分片 notify
   src/nfc_tag.*      RC522 读卡：NTAG NDEF 解析 / MIFARE Classic 读块
-  src/mqtt_bridge.*  MQTT 连接、遗嘱、状态与卡片上报
-  src/main.cpp       状态机：唤醒 → 联网 → 读卡 → 休眠
+  src/main.cpp       主流程：广播 → 读卡 → 上报 → 休眠
+
 app/                 uni-app 项目（HBuilderX 直接打开 app 目录）
-  utils/mqtt.js      极简 MQTT 3.1.1 over WebSocket（零依赖）
-  utils/link.js      连接管理 / 设备自动发现 / 指令下发
+  utils/ble.js       扫描 / 连接 / 收发行（分帧、拼包）
   utils/nfc.js       Android NFC 读写（Native.js）
-  pages/index        设备状态 + 一键读卡
-  pages/write        手机写卡 / 手机读卡 / 历史记录
-  pages/setup        设备配网引导 + MQTT 设置 + 设备控制
+  utils/config.js    本地历史与草稿
+  pages/index        扫描连接 + 读卡
+  pages/write        手机写卡 / 手机读卡 / 历史
+  pages/setup        使用说明 + 协议
 ```
 
 ## 硬件
@@ -37,7 +39,7 @@ app/                 uni-app 项目（HBuilderX 直接打开 app 目录）
 | 主控 | ESP32-C3 Super Mini（4MB Flash / BLE5 / WiFi） |
 | 读卡 | RC522 Mini 黑板（SPI，**只能 3.3V**） |
 | 标签 | NTAG213/215/216 贴纸、MIFARE Classic 1K 卡 |
-| 其他 | 轻触按键 ×1、10kΩ 电阻 ×1（唤醒按键上拉） |
+| 其他 | 轻触按键 ×1、10kΩ 电阻 ×1（唤醒键上拉） |
 
 接线（模块丝印 → ESP32-C3）：
 
@@ -51,9 +53,9 @@ app/                 uni-app 项目（HBuilderX 直接打开 app 目录）
 | NSS | GPIO7 | SPI CS |
 | RST | GPIO10 | 复位 |
 
-唤醒按键：一端接 **GPIO0**，另一端接 GND，同时 GPIO0 用 **10kΩ 上拉到 3.3V**。
+唤醒按键：一端接 **GPIO0**，另一端接 GND，GPIO0 用 **10kΩ 上拉到 3.3V**。
 
-> 为什么不用板载 BOOT 键（GPIO9）：它会在启动时被采样为下载模式，按住唤醒会进不了固件。
+> 不用板载 BOOT 键（GPIO9）：它启动时被采样为下载模式，按住唤醒会进不了固件。
 > ESP32-C3 深度睡眠只支持 GPIO0~GPIO5 唤醒，所以选 GPIO0。
 
 ## 固件
@@ -65,70 +67,62 @@ pio run -t upload       # 烧录（USB-C 直连）
 pio device monitor      # 115200 看日志
 ```
 
-关键参数在 [config.h](firmware/include/config.h)：引脚、`AWAKE_IDLE`（默认 60s 无操作休眠）、默认 MQTT 服务器。
-
 运行流程：
 
-1. 按键唤醒（或上电）→ 等手指松开 → 初始化 RC522
-2. 用 NVS 里的 WiFi 连接（20s 超时），成功则连 MQTT
-3. 每 150ms 寻卡，读到卡片立即上报 `card` 主题；同一张卡 3s 内不重复上报
-4. `AWAKE_IDLE` 内无任何交互 → 上报 `online:0` → RC522 软断电 → 深睡（GPIO0 低电平唤醒）
-5. 若 WiFi 未配置/连不上 → 开热点 `NFC-<mac>`（密码 `nfcsetup`）+ 配置网页，3 分钟后自动休眠
+1. 按键唤醒（或上电）→ 等手指松开 → 初始化 RC522 + BLE
+2. 以 `NFC-<MAC后3字节>` 名字广播，等待手机连接
+3. 连接期间每 150ms 寻卡；读到卡片立刻 notify `CARD {...}`，同一张卡 3s 内不重复
+4. 断开连接 20 秒无重连 → 深度休眠；上电 2 分钟没人连接 → 深度休眠
+5. 收到 `SLEEP` 命令立即休眠
 
-## 配网
+## BLE 协议
 
-1. 设备首次上电进配网模式（蓝灯 200ms 闪烁）
-2. 手机 Wi-Fi 连 `NFC-xxxxxx`，密码 `nfcsetup`
-3. 浏览器打开 `http://192.168.4.1`，填 WiFi（2.4G）+ MQTT 服务器/端口/账号/主题前缀
-4. 保存 → 设备重启并联网
+| 项 | 值 |
+| --- | --- |
+| 设备名 | `NFC-xxxxxx` |
+| 服务 | `FFE0` |
+| 写入（手机→设备） | `FFE1` |
+| 通知（设备→手机） | `FFE2` |
+| 编码 | UTF-8 文本，`\n` 结尾分帧，单包 ≤18 字节 |
 
-也可以直接用公共服务器 `broker.emqx.io:1883` 试跑（注意：公开 broker 任何人都能订阅，仅用于验证）。
+命令与回包：
 
-## MQTT 协议
-
-主题前缀 `base`（默认 `nfc`），设备 ID 为 MAC 后 3 字节，例如 `c3a1b2`。
-
-| 主题 | 方向 | 说明 |
+| 手机发送 | 设备回包 | 说明 |
 | --- | --- | --- |
-| `nfc/<id>/state` | 设备 → 手机 | retained，`{"online":1,"ip":"..","rssi":-58,"fw":"1.0.0","sleep_in":60}`，遗嘱为 `{"online":0}` |
-| `nfc/<id>/card` | 设备 → 手机 | `{"uid":"04A1B2C3","type":"NTAG213","url":"https://..","text":".."}` |
-| `nfc/<id>/cmd` | 手机 → 设备 | `{"cmd":"read"}` / `{"cmd":"awake","sec":600}` / `{"cmd":"sleep"}` |
+| `READ` | `OK READ` 然后 `CARD {...}` | 进入读卡等待 |
+| `INFO` | `INFO {"id":"NFC-C3A1B2","fw":"1.1.0"}` | 设备信息 |
+| `PING` | `PONG` | 心跳 |
+| `SLEEP` | `BYE` | 立即深度休眠 |
 
-读卡数据字段：`uid`、`type`（NTAG213/215/216、MIFARE 1K/4K、UNKNOWN）、`url`、`text`、`formatted`（是否已格式化 NDEF）。
+`CARD` 负载：`{"uid":"04A1B2C3","type":"NTAG213","url":"https://...","text":"..."}`
+`type` 可能为 `NTAG213/215/216`、`MIFARE 1K/4K`、`UNKNOWN`；无 NDEF 时只有 `uid`。
 
 ## App
 
-HBuilderX → 打开目录 → 选择 `app`，运行到 Android 手机或云打包。
+HBuilderX → 打开目录 → 选 `app`，运行到 Android 手机或云打包。
 
-首次运行会连默认 `wss://broker.emqx.io:8084/mqtt`；在「配网 / 设置」里改成你自己 broker 的 **WebSocket 端口**（EMQX 默认 `8084/mqtt`（wss）/ `8083/mqtt`（ws））。
-
-流程：
-
-1. 首页 → 按一下设备按键唤醒 → 状态变「在线」
-2. 点「读取 NFC 卡片」，把卡贴到 RC522
-3. 卡片出现后点「写入新卡」跳到写卡页，把空白标签贴到**手机** NFC 感应区写入
-
-要求：
-
-- Android 手机，**必须有 NFC**；`manifest.json` 已加 `NFC` 权限与 `uses-feature`
-- iOS 不支持本项目写卡（CoreNFC 需要原生插件与付费账号），仅可做 MQTT 查看
+- Android 手机需支持 BLE 与 NFC；`manifest.json` 已声明 `NFC` 权限与 `uses-feature`
+- 首页扫描到 `NFC-` 前缀设备后点击连接（无配对码）
+- 「写卡 / 记录」页用手机 NFC 写空白标签；写卡用的是 Android `enableReaderMode` + `NdefRecord.createUri`
+- iOS 不支持写卡（CoreNFC 需原生插件与付费账号），本项目仅支持 Android
 
 ## 省电
 
 | 状态 | 电流 |
 | --- | --- |
-| 唤醒 + WiFi 收卡 | ~80–100 mA |
-| 深睡（RC522 软断电） | ~50 µA |
+| 连接读卡 | ~85 mA |
+| BLE 广播等待 | ~25 mA |
+| 深度休眠（RC522 软断电） | ~50 µA |
 
-所以正确用法是：**要用的时候按一下按键，用完自动睡**。想长时间在线，可以在 App 里点「保持唤醒 10 分钟」，或改成 USB 常供电。
+正确用法：要用时按一下按键，用完点「休眠」或直接放手（20s 自动睡）。
 
 ## 常见问题
 
-- **读不到卡**：先用 MIFARE Classic 空白卡验证 SPI 接线；NTAG 贴纸要贴天线中心；确认 3.3V 供电，天线周围不要放金属。
-- **卡片能读到 UID 但没有 URL**：卡未格式化或不是 NDEF；MIFARE Classic 只读前 1K 且需要默认密钥 A（`FF..FF`）。
-- **App 连不上 broker**：设备端是 TCP `1883`，App 端是 WebSocket `8084/mqtt`，两者要指向同一个 broker 实例。
-- **改了主题前缀后收不到**：设备端在配网页、App 端在设置页，两边必须一致。
-- **设备一直不睡**：点 App 里的「立即休眠」，或检查是否有人按住按键（GPIO0 被拉低会持续保活）。
+- **扫描不到设备**：确认设备蓝灯在慢闪（在广播）；Android 需要定位权限才能扫 BLE。
+- **连上但读不到卡**：先用 MIFARE Classic 空白卡验证 SPI 接线；NTAG 贴纸要贴天线中心。
+- **只看到 UID 没有 URL**：卡未格式化或不是 NDEF；MIFARE Classic 只读前 1K，且需默认密钥 A（`FF..FF`）。
+- **App 报「没有找到 NFC 服务」**：固件是旧版（MQTT 版）或 UUID 被改，重烧 `firmware/` 最新代码。
+- **设备一直不休眠**：点 App 里「休眠」，或检查按键是否被卡住（GPIO0 被拉低会一直保持唤醒）。
 
 ## License
 

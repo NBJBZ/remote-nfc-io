@@ -1,6 +1,6 @@
 #pragma once
 
-#define FW_VERSION "1.0.0"
+#define FW_VERSION "1.1.0"
 
 // ---------- RC522 (SPI) ----------
 #define PIN_SCK   4
@@ -15,14 +15,7 @@
 #define PIN_WAKE  0
 
 // ---------- 时间参数 ----------
-#define AP_PASSWORD      "nfcsetup"     // 配网热点密码
-#define PORTAL_TIMEOUT   180000UL       // 未配网时开热点保持 3 分钟
-#define WIFI_TIMEOUT     20000UL        // WiFi 连接超时
-#define AWAKE_IDLE      60000UL         // 空闲 60s 自动休眠
-#define CARD_COOLDOWN   3000UL          // 同一张卡重复上报间隔
-#define CARD_POLL       150UL           // 寻卡轮询间隔
-
-// ---------- 默认 MQTT ----------
-#define DEFAULT_MQTT_HOST "broker.emqx.io"
-#define DEFAULT_MQTT_PORT 1883
-#define DEFAULT_TOPIC_BASE "nfc"
+#define CARD_POLL        150UL        // 寻卡轮询间隔
+#define CARD_COOLDOWN    3000UL       // 同一张卡重复上报间隔
+#define NO_CLIENT_SLEEP  120000UL     // 上电后 2 分钟没人连接 → 休眠
+#define DISC_SLEEP       20000UL      // 断开连接 20s 无重连 → 休眠
