@@ -1,47 +1,31 @@
 /**
  * Android NFC 读写（uni-app App 平台，Native.js 实现）。
- * iOS 无法通过 Native.js 操作 CoreNFC，需原生插件，故仅支持 Android。
+ *
+ * 关键点：
+ * 1. Ndef / NdefFormatable 在 android.nfc.tech 子包里，写错包名 importClass 会返回 null；
+ * 2. 用 enableReaderMode 常驻读卡模式，系统就不会把标签派发给浏览器/其他 App（不会跳转）；
+ * 3. 不能用 FLAG_READER_SKIP_NDEF_CHECK(0x80)，否则 Ndef 技术不会被枚举，写卡会失败；
+ * 4. ReaderCallback 在 Java 线程，必须先切回 JS 线程再调用 Native.js。
  */
 
 const FLAGS = 0x1 | 0x2 | 0x4 | 0x8 | 0x100 // NFC_A|B|F|V + 无系统提示音
 
+const C = {
+  adapter: 'android.nfc.NfcAdapter',
+  record: 'android.nfc.NdefRecord',
+  message: 'android.nfc.NdefMessage',
+  ndef: 'android.nfc.tech.Ndef',
+  formatable: 'android.nfc.tech.NdefFormatable',
+  uri: 'android.net.Uri'
+}
+
 const URI_PREFIX = [
-  '',
-  'http://www.',
-  'https://www.',
-  'http://',
-  'https://',
-  'tel:',
-  'mailto:',
-  'ftp://anonymous:anonymous@',
-  'ftp://ftp.',
-  'ftps://',
-  'sftp://',
-  'smb://',
-  'nfs://',
-  'ftp://',
-  'dav://',
-  'news:',
-  'telnet://',
-  'imap:',
-  'rtsp://',
-  'urn:',
-  'pop:',
-  'sip:',
-  'sips:',
-  'tftp://',
-  'btspp://',
-  'btl2cap://',
-  'btgoep://',
-  'tcpobex://',
-  'irdaobex://',
-  'file://',
-  'urn:epc:id:',
-  'urn:epc:tag:',
-  'urn:epc:pat:',
-  'urn:epc:raw:',
-  'urn:epc:',
-  'urn:nfc:'
+  '', 'http://www.', 'https://www.', 'http://', 'https://', 'tel:', 'mailto:',
+  'ftp://anonymous:anonymous@', 'ftp://ftp.', 'ftps://', 'sftp://', 'smb://',
+  'nfs://', 'ftp://', 'dav://', 'news:', 'telnet://', 'imap:', 'rtsp://',
+  'urn:', 'pop:', 'sip:', 'sips:', 'tftp:', 'btspp://', 'btl2cap://',
+  'btgoep://', 'tcpobex://', 'irdaobex://', 'file://', 'urn:epc:id:',
+  'urn:epc:tag:', 'urn:epc:pat:', 'urn:epc:raw:', 'urn:epc:', 'urn:nfc:'
 ]
 
 let adapter = null
@@ -50,10 +34,23 @@ let opened = false
 
 const hasPlus = () => typeof plus !== 'undefined' && !!plus.android
 
+function cls(name) {
+  try {
+    return plus.android.importClass(name) || null
+  } catch (e) {
+    return null
+  }
+}
+
+function getAdapter() {
+  if (adapter !== null) return adapter
+  const A = cls(C.adapter)
+  adapter = A ? A.getDefaultAdapter(plus.android.runtimeMainActivity()) : null
+  return adapter
+}
+
 export function nfcSupported() {
-  if (!hasPlus()) return false
-  const a = getAdapter()
-  return !!a
+  return hasPlus() && !!getAdapter()
 }
 
 export function nfcEnabled() {
@@ -63,17 +60,6 @@ export function nfcEnabled() {
   } catch (e) {
     return false
   }
-}
-
-function getAdapter() {
-  if (adapter !== null) return adapter
-  try {
-    const NfcAdapter = plus.android.importClass('android.nfc.NfcAdapter')
-    adapter = NfcAdapter.getDefaultAdapter(plus.android.runtimeMainActivity())
-  } catch (e) {
-    adapter = null
-  }
-  return adapter
 }
 
 function toBytes(x) {
@@ -107,42 +93,6 @@ function utf8(bytes) {
 
 const hex = (bytes) => bytes.map((b) => (b < 16 ? '0' : '') + b.toString(16)).join('').toUpperCase()
 
-/** 解析一条 NDEF 记录 */
-function parseRecord(rec) {
-  const out = { tnf: 0, type: '', url: '', text: '' }
-  try {
-    out.tnf = plus.android.invoke(rec, 'getTnf')
-  } catch (e) {}
-  const typeBytes = toBytes(plus.android.invoke(rec, 'getType'))
-  out.type = utf8(typeBytes)
-
-  // URI 记录优先走系统 Uri 解析，最稳
-  if (out.tnf === 1 && out.type === 'U') {
-    try {
-      const uri = plus.android.invoke(rec, 'toUri')
-      const s = plus.android.invoke(uri, 'toString')
-      if (s) out.url = String(s)
-    } catch (e) {}
-    if (!out.url) {
-      const p = toBytes(plus.android.invoke(rec, 'getPayload'))
-      if (p.length) out.url = (URI_PREFIX[p[0] & 0x3f] || '') + utf8(p.slice(1)).trim()
-    }
-    return out
-  }
-
-  const payload = toBytes(plus.android.invoke(rec, 'getPayload'))
-  if (out.tnf === 1 && out.type === 'T' && payload.length) {
-    const lang = payload[0] & 0x3f
-    out.text = utf8(payload.slice(1 + lang)).trim()
-  } else if (out.tnf === 1 && out.type === 'U' && payload.length) {
-    out.url = (URI_PREFIX[payload[0] & 0x3f] || '') + utf8(payload.slice(1)).trim()
-  } else if (payload.length) {
-    out.text = utf8(payload).replace(/\u0000+$/, '').trim()
-  }
-  return out
-}
-
-/** 读取标签 UID */
 export function tagUid(tag) {
   try {
     return hex(toBytes(plus.android.invoke(tag, 'getId')))
@@ -151,59 +101,143 @@ export function tagUid(tag) {
   }
 }
 
-/** 读取贴上的标签（需在 ReaderMode 回调里调用） */
-export function readTag(tag) {
-  const res = { uid: '', type: '', url: '', text: '', records: [] }
+function parseRecord(rec) {
+  const out = { tnf: 0, type: '', url: '', text: '', aar: '' }
   try {
-    res.uid = hex(toBytes(plus.android.invoke(tag, 'getId')))
-    const tech = plus.android.invoke(tag, 'getTechList')
-    const techList = toBytes(tech).length ? tech : tech
-    try {
-      const arr = plus.android.invoke(techList, 'length') ? techList : []
-      res.type = Array.from(arr).join(',')
-    } catch (e) {}
+    out.tnf = plus.android.invoke(rec, 'getTnf')
   } catch (e) {}
+  out.type = utf8(toBytes(plus.android.invoke(rec, 'getType')))
+
+  if (out.tnf === 1 && out.type === 'U') {
+    try {
+      const uri = plus.android.invoke(rec, 'toUri')
+      const s = plus.android.invoke(uri, 'toString')
+      if (s) out.url = String(s)
+    } catch (e) {}
+  }
+
+  const payload = toBytes(plus.android.invoke(rec, 'getPayload'))
+  if (out.tnf === 4 && out.type === 'android.com:pkg') {
+    out.aar = utf8(payload).trim()            // AAR 记录：包名
+  } else if (out.tnf === 1 && out.type === 'T' && payload.length) {
+    out.text = utf8(payload.slice(1 + (payload[0] & 0x3f))).trim()
+  } else if (!out.url && out.tnf === 1 && out.type === 'U' && payload.length) {
+    out.url = (URI_PREFIX[payload[0] & 0x3f] || '') + utf8(payload.slice(1)).trim()
+  } else if (!out.text && payload.length) {
+    out.text = utf8(payload).replace(/\u0000+$/, '').trim()
+  }
+  return out
+}
+
+/** 读取贴上的标签 */
+export function readTag(tag) {
+  const res = { uid: tagUid(tag), type: '', url: '', text: '', records: [] }
+  const Ndef = cls(C.ndef)
+  if (!Ndef) return { ...res, error: 'Ndef 类加载失败' }
 
   try {
-    const Ndef = plus.android.importClass('android.nfc.Ndef')
-    const ndef = Ndef.get(tag)
-    if (ndef) {
-      ndef.connect()
-      try {
-        const msg = plus.android.invoke(ndef, 'getNdefMessage')
-        const recs = msg ? plus.android.invoke(msg, 'getRecords') : null
-        const n = recs ? Number(plus.android.invoke(recs, 'length') || recs.length || 0) : 0
-        for (let i = 0; i < n; i++) {
-          const r = plus.android.invoke(recs, i)
-          const parsed = parseRecord(r)
-          res.records.push(parsed)
-          if (!res.url && parsed.url) res.url = parsed.url
-          if (!res.text && parsed.text) res.text = parsed.text
-        }
-      } finally {
-        try {
-          ndef.close()
-        } catch (e) {}
-      }
+    res.type = String(plus.android.invoke(tag, 'getTechList'))
+  } catch (e) {}
+
+  const ndef = Ndef.get(tag)
+  if (!ndef) return { ...res, error: '该标签没有 NDEF 内容（加密卡或未格式化）' }
+
+  try {
+    ndef.connect()
+    const msg = plus.android.invoke(ndef, 'getNdefMessage')
+    const recs = msg ? plus.android.invoke(msg, 'getRecords') : null
+    const n = recs ? Number(plus.android.invoke(recs, 'length') || 0) : 0
+    for (let i = 0; i < n; i++) {
+      const p = parseRecord(plus.android.invoke(recs, i))
+      res.records.push(p)
+      if (!res.url && p.url) res.url = p.url
+      if (!res.text && p.text) res.text = p.text
+      if (!res.aar && p.aar) res.aar = p.aar
     }
   } catch (e) {
     res.error = '读取失败：' + (e.message || e)
+  } finally {
+    try {
+      ndef.close()
+    } catch (e) {}
   }
   return res
 }
 
-/** 写入 URL 到标签（需在 ReaderMode 回调里调用） */
-export function writeUrl(tag, url) {
-  const NdefRecord = plus.android.importClass('android.nfc.NdefRecord')
-  const record = NdefRecord.createUri(url)
-  const msg = mkObject('android.nfc.NdefMessage', [record])
+function mkRecord(url) {
+  const R = cls(C.record)
+  if (!R) throw new Error('NdefRecord 类加载失败')
+  let rec = null
+  try {
+    rec = R.createUri(url)
+  } catch (e) {}
+  if (!rec) {
+    const U = cls(C.uri)
+    if (U) {
+      try {
+        rec = R.createUri(U.parse(url))
+      } catch (e) {}
+    }
+  }
+  if (!rec) throw new Error('构造 NDEF 记录失败，检查网址格式')
+  return rec
+}
 
-  const Ndef = plus.android.importClass('android.nfc.Ndef')
+/** AAR 记录：TNF_EXTERNAL_TYPE + android.com:pkg + 包名 */
+function mkAar(pkg) {
+  const R = cls(C.record)
+  if (!R || !pkg) return null
+  try {
+    const r = R.createApplicationRecord(pkg)
+    if (r) return r
+  } catch (e) {}
+  try {
+    // 兜底：手工构造（TNF_EXTERNAL_TYPE = 4）
+    const sPkg = plus.android.newObject('java.lang.String', [pkg])
+    const sType = plus.android.newObject('java.lang.String', ['android.com:pkg'])
+    const payload = plus.android.invoke(sPkg, 'getBytes')
+    const type = plus.android.invoke(sType, 'getBytes')
+    return new R(4, type, null, payload)
+  } catch (e) {
+    return null
+  }
+}
+
+function mkMessage(records) {
+  const M = cls(C.message)
+  if (!M) throw new Error('NdefMessage 类加载失败')
+  const arr = Array.isArray(records) ? records : [records]
+  try {
+    const m = plus.android.newObject(C.message, [arr])
+    if (m) return m
+  } catch (e) {}
+  return new M(arr)
+}
+
+/** 写入标签：url + 可选 AAR 记录（合计两条，和原卡一致） */
+export function writeUrl(tag, url, aarPkg) {
+  const Ndef = cls(C.ndef)
+  if (!Ndef) throw new Error('Ndef 类加载失败')
+
+  const records = [mkRecord(url)]
+  if (aarPkg) {
+    const aar = mkAar(aarPkg)
+    if (aar) records.push(aar)
+  }
+
+  const msg = mkMessage(records)
+  let size = 0
+  try {
+    size = toBytes(plus.android.invoke(msg, 'toByteArray')).length
+  } catch (e) {}
+
   const ndef = Ndef.get(tag)
   if (ndef) {
     ndef.connect()
     try {
-      if (!plus.android.invoke(ndef, 'isWritable')) throw new Error('卡片已被锁定，无法写入')
+      if (!plus.android.invoke(ndef, 'isWritable')) throw new Error('标签已锁定，不能写入')
+      const max = Number(plus.android.invoke(ndef, 'getMaxSize') || 0)
+      if (size && max && size > max) throw new Error(`内容超出容量（${size} > ${max} 字节）`)
       plus.android.invoke(ndef, 'writeNdefMessage', msg)
     } finally {
       try {
@@ -213,9 +247,9 @@ export function writeUrl(tag, url) {
     return true
   }
 
-  const F = plus.android.importClass('android.nfc.NdefFormatable')
-  const f = F.get(tag)
-  if (!f) throw new Error('该卡片不支持 NDEF 格式')
+  const F = cls(C.formatable)
+  const f = F ? F.get(tag) : null
+  if (!f) throw new Error('该标签不支持 NDEF 写入（加密卡或只读卡）')
   f.connect()
   try {
     plus.android.invoke(f, 'format', msg)
@@ -227,45 +261,35 @@ export function writeUrl(tag, url) {
   return true
 }
 
-function mkObject(cls, args) {
-  try {
-    return plus.android.newObject(cls, args)
-  } catch (e) {
-    const C = plus.android.importClass(cls)
-    return new C(...args)
-  }
-}
-
 /**
- * 打开一次性 NFC 会话：贴卡后回调 onTag(tag)，由调用方调用 readTag / writeUrl。
- * 结束后自动关闭，避免持续抢占 NFC。
+ * 常驻读卡模式：页面打开即占用 NFC，系统不会再派发标签（不会跳浏览器）。
+ * onTag(tag) 在 JS 线程被调用；返回 false 表示不处理。
+ * onError(err) 可选。
  */
-export function startSession({ onTag, onError, autoStop = true }) {
-  return new Promise((resolve, reject) => {
-    if (!hasPlus()) return reject(new Error('仅 Android App 端支持 NFC'))
-    const a = getAdapter()
-    if (!a) return reject(new Error('本机不支持 NFC'))
-    if (!a.isEnabled()) return reject(new Error('请先在系统设置中打开 NFC'))
-    stopSession()
-    const main = plus.android.runtimeMainActivity()
-    callback = plus.android.implements('android.nfc.NfcAdapter$ReaderCallback', {
-      onTagDiscovered: (tag) => {
-        if (autoStop) stopSession()
+export function watch({ onTag, onError }) {
+  if (!hasPlus()) throw new Error('仅 Android App 端支持 NFC')
+  const a = getAdapter()
+  if (!a) throw new Error('本机不支持 NFC')
+  if (!a.isEnabled()) throw new Error('请先在系统设置中打开 NFC')
+  if (opened) return
+
+  const main = plus.android.runtimeMainActivity()
+  callback = plus.android.implements('android.nfc.NfcAdapter$ReaderCallback', {
+    onTagDiscovered: (tag) => {
+      setTimeout(() => {
         try {
-          const ret = onTag(tag)
-          resolve(ret)
+          onTag(tag)
         } catch (e) {
           if (onError) onError(e)
-          reject(e)
         }
-      }
-    })
-    a.enableReaderMode(main, callback, FLAGS, null)
-    opened = true
+      }, 20)
+    }
   })
+  a.enableReaderMode(main, callback, FLAGS, null)
+  opened = true
 }
 
-export function stopSession() {
+export function unwatch() {
   if (!opened) return
   try {
     const a = getAdapter()
@@ -273,4 +297,32 @@ export function stopSession() {
   } catch (e) {}
   callback = null
   opened = false
+}
+
+/** 一次性会话：贴卡后自动关闭 */
+export function startSession({ onTag, onError }) {
+  return new Promise((resolve, reject) => {
+    try {
+      watch({
+        onTag: (tag) => {
+          let ret
+          try {
+            ret = onTag(tag)
+          } catch (e) {
+            unwatch()
+            if (onError) onError(e)
+            return reject(e instanceof Error ? e : new Error(String(e)))
+          }
+          unwatch()
+          Promise.resolve(ret).then(resolve, reject)
+        },
+        onError: (e) => {
+          unwatch()
+          reject(e)
+        }
+      })
+    } catch (e) {
+      reject(e)
+    }
+  })
 }

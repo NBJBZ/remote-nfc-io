@@ -2,10 +2,12 @@ const CFG_KEY = 'nfc_iot_cfg'
 const CARD_KEY = 'nfc_iot_cards'
 
 const DEFAULTS = {
-  broker: 'wss://broker.emqx.io:8084/mqtt', // 与固件同一 broker，WebSocket 端口
+  broker: 'wss://broker.emqx.io:8084/mqtt', // 旧 MQTT 版本遗留，BLE 版不再使用
   user: '',
   pass: '',
-  base: 'nfc'
+  base: 'nfc',
+  useAar: true,                              // 写入时附加 Android Application Record
+  aarPkg: 'com.eg.android.AlipayGphone'      // AAR 指向的包名（支付宝）
 }
 
 export function getCfg() {

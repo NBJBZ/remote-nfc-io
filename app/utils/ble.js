@@ -81,13 +81,22 @@ export function initAdapter() {
 export async function startScan(onFound) {
   await initAdapter()
   bindListeners()
+  uni.onBluetoothAdapterStateChange((res) => {
+    stateCb(res.available ? 'adapter-on' : 'adapter-off')
+  })
+  // 不过滤名字：先看能不能收到任何设备，再谈连接
   uni.onBluetoothDeviceFound((res) => {
     ;(res.devices || []).forEach((d) => {
       const name = d.name || d.localName || ''
-      if (/^NFC-/i.test(name)) onFound({ deviceId: d.deviceId, name })
+      onFound({
+        deviceId: d.deviceId,
+        name: name,
+        rssi: typeof d.RSSI === 'number' ? d.RSSI : null,
+        isTarget: /^NFC-/i.test(name)
+      })
     })
   })
-  await call(uni.startBluetoothDevicesDiscovery, { allowDuplicatesKey: false })
+  await call(uni.startBluetoothDevicesDiscovery, { allowDuplicatesKey: true })
 }
 
 export function stopScan() {
